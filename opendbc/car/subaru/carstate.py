@@ -3,7 +3,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.subaru.values import DBC, CanBus, SubaruFlags
+from opendbc.car.subaru.values import CAR, DBC, CanBus, SubaruFlags
 from opendbc.car import CanSignalRateCalculator
 
 
@@ -83,7 +83,15 @@ class CarState(CarStateBase):
     cp_cruise = cp_alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else cp
     cp_es_brake = cp_alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else cp_cam
 
-    if self.CP.flags & (SubaruFlags.HYBRID | SubaruFlags.LKAS_ANGLE):
+    if self.car_fingerprint == CAR.SUBARU_FORESTER_2022:
+      # EyeSight also requests steering with ACC off. The torque message stays inactive.
+      ret.stockLkas = cp_cam.vl["ES_LKAS_ANGLE"]["LKAS_Request"] != 0
+
+      # On the 2023 Sport, ES_Brake can report cruise active during a collision warning with cruise main off.
+      # ES_Status stays low in that case and remains high during an accelerator override.
+      ret.cruiseState.enabled = cp_cam.vl["ES_Status"]["Cruise_Activated"] != 0
+      ret.cruiseState.available = cp_cam.vl["ES_DashStatus"]["Cruise_On"] != 0
+    elif self.CP.flags & (SubaruFlags.HYBRID | SubaruFlags.LKAS_ANGLE):
       # ES_DashStatus->Cruise_Activated_Dash is likely intended for the dash display only, as it falls
       # during user gas override and at standstill. ES_Status is missing on hybrid, so we use ES_Brake instead
 
@@ -141,8 +149,11 @@ class CarState(CarStateBase):
 
   @staticmethod
   def get_can_parsers(CP):
+    forester = CP.carFingerprint == CAR.SUBARU_FORESTER_2022
+    main_messages = [("Steering_2", 50)] if forester else []
+    camera_messages = [("ES_LKAS_ANGLE", 50), ("ES_Status", 20)] if forester else []
     return {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus.main),
-      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus.camera),
+      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], main_messages, CanBus.main),
+      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], camera_messages, CanBus.camera),
       Bus.alt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus.alt)
     }

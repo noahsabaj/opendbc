@@ -36,6 +36,10 @@ class CarInterface(CarInterfaceBase):
       if ret.flags & SubaruFlags.GLOBAL_GEN2:
         ret.safetyConfigs[0].safetyParam |= SubaruSafetyFlags.GEN2.value
 
+    if candidate == CAR.SUBARU_FORESTER_2022:
+      # Direct consumers of opendbc must not inherit the prior Forester's torque safety model.
+      ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.noOutput)]
+
     ret.steerLimitTimer = 0.4
     ret.steerActuatorDelay = 0.1
 
@@ -101,6 +105,11 @@ class CarInterface(CarInterfaceBase):
       ret.safetyConfigs[0].safetyParam |= SubaruSafetyFlags.LONG.value
 
     return ret
+
+  def update(self, can_packets):
+    if isinstance(self.CC, CarController) and self.CC.forester_preview is not None:
+      self.CC.forester_preview.observe(can_packets)
+    return super().update(can_packets)
 
   @staticmethod
   def init(CP, can_recv, can_send, communication_control=None):

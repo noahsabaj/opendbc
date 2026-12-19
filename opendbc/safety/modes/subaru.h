@@ -24,16 +24,20 @@
 #define MSG_SUBARU_CruiseControl         0x240U
 #define MSG_SUBARU_Throttle              0x40U
 #define MSG_SUBARU_Steering_Torque       0x119U
+#define MSG_SUBARU_Steering_2            0x11aU
 #define MSG_SUBARU_Wheel_Speeds          0x13aU
 
 #define MSG_SUBARU_ES_LKAS               0x122U
+#define MSG_SUBARU_ES_LKAS_ANGLE         0x124U
 #define MSG_SUBARU_ES_Distance           0x221U
+#define MSG_SUBARU_ES_Status             0x222U
 #define MSG_SUBARU_ES_DashStatus         0x321U
 #define MSG_SUBARU_ES_LKAS_State         0x322U
 #define MSG_SUBARU_ES_Infotainment       0x323U
 
 #define SUBARU_MAIN_BUS 0U
 #define SUBARU_ALT_BUS  1U
+#define SUBARU_CAM_BUS  2U
 
 #define SUBARU_BASE_TX_MSGS(alt_bus, lkas_msg) \
   {(lkas_msg),                   SUBARU_MAIN_BUS, 8, .check_relay = true},  \
@@ -50,6 +54,14 @@
   {.msg = {{MSG_SUBARU_Wheel_Speeds,    (alt_bus),       8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
   {.msg = {{MSG_SUBARU_Brake_Status,    (alt_bus),       8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
   {.msg = {{MSG_SUBARU_CruiseControl,   (alt_bus),       8, 20U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+
+#define SUBARU_ANGLE_RX_CHECKS                                                                                                       \
+  {.msg = {{MSG_SUBARU_Throttle,        SUBARU_MAIN_BUS, 8, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+  {.msg = {{MSG_SUBARU_Steering_Torque, SUBARU_MAIN_BUS, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+  {.msg = {{MSG_SUBARU_Steering_2,      SUBARU_MAIN_BUS, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+  {.msg = {{MSG_SUBARU_Wheel_Speeds,    SUBARU_MAIN_BUS, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+  {.msg = {{MSG_SUBARU_Brake_Status,    SUBARU_MAIN_BUS, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+  {.msg = {{MSG_SUBARU_ES_Status,       SUBARU_CAM_BUS,  8, 20U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
 
 static uint32_t subaru_get_checksum(const CANPacket_t *msg) {
   return (uint8_t)msg->data[0];
@@ -76,8 +88,18 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
     update_sample(&safety.torque_driver, torque_driver_new);
   }
 
-  // enter controls on rising edge of ACC, exit controls on ACC off
-  if (msg_matches(msg, MSG_SUBARU_CruiseControl, alt_main_bus)) {
+  // Angle mode uses ES_Status.Cruise_Activated on the camera bus to avoid Brake_Status FCW false triggers.
+  if (safety_setup.subaru_angle) {
+    if (msg_matches(msg, MSG_SUBARU_Steering_2, SUBARU_MAIN_BUS)) {
+      int angle_meas_new = -1 * to_signed(GET_BYTES_LE(msg, 3, 3) & 0x1FFFFU, 17);
+      update_sample(&safety.angle_meas, angle_meas_new);
+    }
+    if (msg_matches(msg, MSG_SUBARU_ES_Status, SUBARU_CAM_BUS)) {
+      bool cruise_engaged = GET_BIT(msg, 29U);
+      pcm_cruise_check(cruise_engaged);
+    }
+  } else if (msg_matches(msg, MSG_SUBARU_CruiseControl, alt_main_bus)) {
+    // enter controls on rising edge of ACC, exit controls on ACC off
     bool cruise_engaged = GET_BIT(msg, 41U);
     pcm_cruise_check(cruise_engaged);
   }
@@ -90,6 +112,7 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
     uint32_t fl = (GET_BYTES_LE(msg, 6, 2) >> 3) & 0x1FFFU;
 
     safety.vehicle_moving = (fr | rr | rl | fl) != 0U;
+    UPDATE_VEHICLE_SPEED((float)(fr + rr + rl + fl) * 0.25f * 0.057f * KPH_TO_MS);
   }
 
   if (msg_matches(msg, MSG_SUBARU_Brake_Status, alt_main_bus)) {
@@ -128,6 +151,26 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     violation = steer_torque_cmd_checks(desired_torque, steer_req, limits);
   }
 
+  // research angle-steering checks (gated behind SUBARU_PARAM_ANGLE; runtime Forester stays dashcamOnly)
+  if (msg->addr == MSG_SUBARU_ES_LKAS_ANGLE) {
+    const AngleSteeringLimits SUBARU_ANGLE_STEERING_LIMITS = {
+      .max_angle = 36000,  // 360.00 deg
+      .angle_deg_to_can = 100.0f,
+      .frequency = 50U,
+    };
+    const AngleSteeringParams SUBARU_FORESTER_ANGLE_PARAMS = {
+      .slip_factor = -0.0006281955863217758f,  // calc_slip_factor(VM) for SUBARU_FORESTER_2022
+      .steer_ratio = 17.0f,
+      .wheelbase = 2.67f,
+    };
+
+    int desired_angle = -1 * to_signed(GET_BYTES_LE(msg, 5, 3) & 0x1FFFFU, 17);
+    bool steer_req = GET_BIT(msg, 12U);
+    uint8_t set_3 = (msg->data[7] >> 4) & 0x3U;
+    bool set_3_violation = steer_req ? (set_3 != 3U) : ((set_3 != 2U) && (set_3 != 3U));
+    violation = steer_angle_cmd_checks_vm(desired_angle, steer_req, SUBARU_ANGLE_STEERING_LIMITS, SUBARU_FORESTER_ANGLE_PARAMS) || set_3_violation;
+  }
+
   // check es_distance cruise_throttle limits
   if (msg->addr == MSG_SUBARU_ES_Distance) {
     uint32_t cruise_throttle = GET_BYTES_LE(msg, 2, 2) & 0x1FFFU;
@@ -156,15 +199,27 @@ static safety_config subaru_init(uint16_t param) {
     SUBARU_COMMON_TX_MSGS(SUBARU_ALT_BUS)
   };
 
+  static const CanMsg SUBARU_ANGLE_TX_MSGS[] = {
+    SUBARU_BASE_TX_MSGS(SUBARU_MAIN_BUS, MSG_SUBARU_ES_LKAS_ANGLE)
+    SUBARU_COMMON_TX_MSGS(SUBARU_MAIN_BUS)
+  };
+
   const uint16_t SUBARU_PARAM_GEN2 = 1;
+  const uint16_t SUBARU_PARAM_ANGLE = 8;
 
   safety_setup.subaru_gen2 = GET_FLAG(param, SUBARU_PARAM_GEN2);
+  safety_setup.subaru_angle = GET_FLAG(param, SUBARU_PARAM_ANGLE);
 
   // TODO: re-enable once more work is done on the limits
   // revert this in the PR that re-enables Subaru longitudinal: https://github.com/commaai/opendbc/pull/3689
 
   safety_config ret;
-  if (safety_setup.subaru_gen2) {
+  if (safety_setup.subaru_angle) {
+    static const RxCheck subaru_angle_rx_checks[] = {
+      SUBARU_ANGLE_RX_CHECKS
+    };
+    ret = BUILD_SAFETY_CFG(subaru_angle_rx_checks, SUBARU_ANGLE_TX_MSGS);
+  } else if (safety_setup.subaru_gen2) {
     static const RxCheck subaru_gen2_rx_checks[] = {
       SUBARU_COMMON_RX_CHECKS(SUBARU_ALT_BUS)
     };

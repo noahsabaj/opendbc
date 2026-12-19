@@ -1,10 +1,11 @@
 import numpy as np
 from opendbc.can import CANPacker
-from opendbc.car import Bus, make_tester_present_msg
+from opendbc.car import Bus, make_tester_present_msg, structs
 from opendbc.car.lateral import apply_driver_steer_torque_limits, common_fault_avoidance
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.subaru import subarucan
-from opendbc.car.subaru.values import DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
+from opendbc.car.subaru.forester import ForesterAnglePreview
+from opendbc.car.subaru.values import CAR, DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
 
 # FIXME: These limits aren't exact. The real limit is more than likely over a larger time period and
 # involves the total steering angle change rather than rate, but these limits work well for now
@@ -23,7 +24,15 @@ class CarController(CarControllerBase):
     self.p = CarControllerParams(CP)
     self.packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
 
+    self.forester_preview = ForesterAnglePreview(CP) if CP.carFingerprint == CAR.SUBARU_FORESTER_2022 else None
+
   def update(self, CC, CS, now_nanos):
+    if self.forester_preview is not None:
+      # card never calls apply on passive cars. Keep direct replays passive as well.
+      self.forester_preview.update(CC, CS, now_nanos)
+      self.frame += 1
+      return structs.CarControl.Actuators(), []
+
     actuators = CC.actuators
     hud_control = CC.hudControl
     pcm_cancel_cmd = CC.cruiseControl.cancel
