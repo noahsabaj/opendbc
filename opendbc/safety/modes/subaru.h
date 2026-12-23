@@ -88,7 +88,7 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
     update_sample(&safety.torque_driver, torque_driver_new);
   }
 
-  // Angle mode uses ES_Status.Cruise_Activated on the camera bus to avoid Brake_Status FCW false triggers.
+  // Angle mode reads ES_Status.Cruise_Activated on the camera bus. ES_Brake.Cruise_Activated can pulse during a collision warning with cruise off.
   if (safety_setup.subaru_angle) {
     if (msg_matches(msg, MSG_SUBARU_Steering_2, SUBARU_MAIN_BUS)) {
       int angle_meas_new = -1 * to_signed(GET_BYTES_LE(msg, 3, 3) & 0x1FFFFU, 17);
@@ -160,7 +160,7 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     };
     const AngleSteeringParams SUBARU_FORESTER_ANGLE_PARAMS = {
       .slip_factor = -0.0006281955863217758f,  // calc_slip_factor(VM) for SUBARU_FORESTER_2022
-      .steer_ratio = 17.0f,
+      .steer_ratio = 13.0f,  // conservative assumption until measured, matches ForesterAnglePreview
       .wheelbase = 2.67f,
     };
 
@@ -207,8 +207,9 @@ static safety_config subaru_init(uint16_t param) {
   const uint16_t SUBARU_PARAM_GEN2 = 1;
   const uint16_t SUBARU_PARAM_ANGLE = 8;
 
-  safety_setup.subaru_gen2 = GET_FLAG(param, SUBARU_PARAM_GEN2);
+  // Angle mode reads speed and brake from the main bus, so it excludes the gen2 bus layout.
   safety_setup.subaru_angle = GET_FLAG(param, SUBARU_PARAM_ANGLE);
+  safety_setup.subaru_gen2 = GET_FLAG(param, SUBARU_PARAM_GEN2) && !safety_setup.subaru_angle;
 
   // TODO: re-enable once more work is done on the limits
   // revert this in the PR that re-enables Subaru longitudinal: https://github.com/commaai/opendbc/pull/3689

@@ -156,7 +156,7 @@ class TestSubaruGen1AngleStockLongitudinalSafety(TestSubaruStockLongitudinalSafe
     super().setUp()
     cp = CarInterface.get_non_essential_params(CAR.SUBARU_FORESTER_2022)
     self.VM = VehicleModel(cp)
-    self.VM.update_params(1.0, 17.0)
+    self.VM.update_params(1.0, 13.0)
 
   def _get_steer_cmd_angle_max(self, speed):
     return min(self.STEER_ANGLE_MAX, get_max_angle_vm(max(speed, 1), self.VM, _ForesterAngleLimits))
@@ -236,6 +236,10 @@ class TestSubaruGen1AngleStockLongitudinalSafety(TestSubaruStockLongitudinalSafe
     self._rx(self._pcm_status_msg(False))
     self._rx(self._pcm_status_msg(True))
     self.assertTrue(self.safety.get_controls_allowed())
+
+
+class TestSubaruGen2FlagAngleStockLongitudinalSafety(TestSubaruGen1AngleStockLongitudinalSafety):
+  SAFETY_PARAM = SubaruSafetyFlags.ANGLE | SubaruSafetyFlags.GEN2
 
 
 if __name__ == "__main__":
