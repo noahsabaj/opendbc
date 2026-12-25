@@ -98,8 +98,10 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
       bool cruise_engaged = GET_BIT(msg, 29U);
       pcm_cruise_check(cruise_engaged);
     }
-  } else if (msg_matches(msg, MSG_SUBARU_CruiseControl, alt_main_bus)) {
-    // enter controls on rising edge of ACC, exit controls on ACC off
+  }
+
+  // enter controls on rising edge of ACC, exit controls on ACC off
+  if (!safety_setup.subaru_angle && msg_matches(msg, MSG_SUBARU_CruiseControl, alt_main_bus)) {
     bool cruise_engaged = GET_BIT(msg, 41U);
     pcm_cruise_check(cruise_engaged);
   }
@@ -112,7 +114,8 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
     uint32_t fl = (GET_BYTES_LE(msg, 6, 2) >> 3) & 0x1FFFU;
 
     safety.vehicle_moving = (fr | rr | rl | fl) != 0U;
-    UPDATE_VEHICLE_SPEED((float)(fr + rr + rl + fl) * 0.25f * 0.057f * KPH_TO_MS);
+    uint32_t speed_sum = fr + rr + rl + fl;
+    UPDATE_VEHICLE_SPEED((float)speed_sum * 0.25f * 0.057f * KPH_TO_MS);
   }
 
   if (msg_matches(msg, MSG_SUBARU_Brake_Status, alt_main_bus)) {
@@ -153,8 +156,10 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
 
   // research angle-steering checks (gated behind SUBARU_PARAM_ANGLE; runtime Forester stays dashcamOnly)
   if (msg->addr == MSG_SUBARU_ES_LKAS_ANGLE) {
+    // An Ascent's EPS stopped following at 201 deg and faulted on 205 to 225 deg commands (commaai/opendbc#3946).
+    // Not measured on a Forester.
     const AngleSteeringLimits SUBARU_ANGLE_STEERING_LIMITS = {
-      .max_angle = 36000,  // 360.00 deg
+      .max_angle = 19000,  // 190.00 deg
       .angle_deg_to_can = 100.0f,
       .frequency = 50U,
     };
@@ -167,8 +172,19 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     int desired_angle = -1 * to_signed(GET_BYTES_LE(msg, 5, 3) & 0x1FFFFU, 17);
     bool steer_req = GET_BIT(msg, 12U);
     uint8_t set_3 = (msg->data[7] >> 4) & 0x3U;
-    bool set_3_violation = steer_req ? (set_3 != 3U) : ((set_3 != 2U) && (set_3 != 3U));
-    violation = steer_angle_cmd_checks_vm(desired_angle, steer_req, SUBARU_ANGLE_STEERING_LIMITS, SUBARU_FORESTER_ANGLE_PARAMS) || set_3_violation;
+    // SET_3 is 3 while steering, 2 or 3 while not
+    bool set_3_violation = (set_3 != 3U) && (steer_req || (set_3 != 2U));
+
+    // The vehicle model check only applies max_angle while not steering, and its lateral accel limit is far above it at low speed
+    const int max_angle = SUBARU_ANGLE_STEERING_LIMITS.max_angle;
+    bool max_angle_violation = steer_req && safety_max_limit_check(desired_angle, max_angle, -max_angle);
+
+    if (set_3_violation || max_angle_violation) {
+      // blocks the command and goes back to the measured angle, so blocked commands can't move the rate limit's reference
+      violation = steer_angle_cmd_common_checks(true, desired_angle, steer_req, max_angle);
+    } else {
+      violation = steer_angle_cmd_checks_vm(desired_angle, steer_req, SUBARU_ANGLE_STEERING_LIMITS, SUBARU_FORESTER_ANGLE_PARAMS);
+    }
   }
 
   // check es_distance cruise_throttle limits

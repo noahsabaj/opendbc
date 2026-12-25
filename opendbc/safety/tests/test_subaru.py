@@ -130,7 +130,7 @@ class TestSubaruGen2TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSaf
 
 class _ForesterAngleLimits:
   STEER_STEP = 2
-  ANGLE_LIMITS = AngleSteeringLimitsVM(360.0)
+  ANGLE_LIMITS = AngleSteeringLimitsVM(190)  # deg
 
 
 class TestSubaruGen1AngleStockLongitudinalSafety(TestSubaruStockLongitudinalSafetyBase, common.AngleSteeringSafetyTest):
@@ -147,7 +147,7 @@ class TestSubaruGen1AngleStockLongitudinalSafety(TestSubaruStockLongitudinalSafe
                                                SubaruMsg.ES_Infotainment)}
   FWD_BLACKLISTED_ADDRS = {SUBARU_CAM_BUS: [SubaruMsg.ES_LKAS_ANGLE, SubaruMsg.ES_DashStatus, SubaruMsg.ES_LKAS_State, SubaruMsg.ES_Infotainment]}
 
-  STEER_ANGLE_MAX = 360
+  STEER_ANGLE_MAX = _ForesterAngleLimits.ANGLE_LIMITS.STEER_ANGLE_MAX
   DEG_TO_CAN = 100
   LATERAL_FREQUENCY = 50
   cnt_angle_cmd = 0
@@ -196,12 +196,35 @@ class TestSubaruGen1AngleStockLongitudinalSafety(TestSubaruStockLongitudinalSafe
         self._reset_speed_measurement(speed + 1.0)
         max_angle_float = get_max_angle_vm(speed, self.VM, _ForesterAngleLimits)
         max_angle_can = min(int(max_angle_float * self.DEG_TO_CAN + 1.0), self.STEER_ANGLE_MAX * self.DEG_TO_CAN)
-        self.safety.set_desired_angle_last(sign * max_angle_can)
-        self.assertTrue(self._tx(self._angle_cmd_msg(sign * max_angle_can / self.DEG_TO_CAN, True)))
-        over_can = int(max_angle_float * self.DEG_TO_CAN + 1.0) + 1
-        over_angle = sign * min(over_can, self.STEER_ANGLE_MAX * self.DEG_TO_CAN) / self.DEG_TO_CAN
-        should_tx = over_can >= self.STEER_ANGLE_MAX * self.DEG_TO_CAN
-        self.assertEqual(should_tx, self._tx(self._angle_cmd_msg(over_angle, True)))
+        for over in (0, 1):
+          self.safety.set_desired_angle_last(sign * max_angle_can)
+          self.assertEqual(not over, self._tx(self._angle_cmd_msg(sign * (max_angle_can + over) / self.DEG_TO_CAN, True)))
+
+  def test_max_angle(self):
+    # At these speeds the lateral accel limit alone allows far more than the maximum angle
+    for speed in (0.0, 1.0, 5.0):
+      self._reset_speed_measurement(speed)
+      for sign in (-1, 1):
+        self._reset_angle_measurement(sign * 100.0)
+        self.safety.set_controls_allowed(True)
+        for angle, should_tx in ((self.STEER_ANGLE_MAX, True), (self.STEER_ANGLE_MAX + 0.01, False), (360.0, False), (600.0, False)):
+          with self.subTest(speed=speed, angle=sign * angle):
+            self._set_prev_desired_angle(sign * angle)
+            self.assertEqual(should_tx, self._tx(self._angle_cmd_msg(sign * angle, True)))
+
+        # a blocked command goes back to the measured angle, which is too far from the maximum for one step at 5 m/s
+        if speed == 5.0:
+          self.assertFalse(self._tx(self._angle_cmd_msg(sign * self.STEER_ANGLE_MAX, True)))
+          self.assertTrue(self._tx(self._angle_cmd_msg(sign * 100.0, True)))
+
+  def test_max_angle_when_inactive(self):
+    # The driver can turn the wheel further than the maximum angle. Commands that don't steer stay at the maximum then.
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for sign in (-1, 1):
+        self._reset_angle_measurement(sign * 474.0)
+        self.assertTrue(self._tx(self._angle_cmd_msg(sign * self.STEER_ANGLE_MAX, False)))
+        self.assertFalse(self._tx(self._angle_cmd_msg(sign * 474.0, False)))
 
   def test_lateral_jerk_limit(self):
     for speed in np.linspace(1.05, 40, 40):
@@ -228,6 +251,17 @@ class TestSubaruGen1AngleStockLongitudinalSafety(TestSubaruStockLongitudinalSafe
           self.safety.set_desired_angle_last(0)
           expected = (set_3 == 3) if req else (set_3 in (2, 3))
           self.assertEqual(expected, self._tx(self._angle_cmd_msg(0.0, req, set_3=set_3)))
+
+  def test_set_3_violation_keeps_rate_limit(self):
+    # Blocked commands must not walk the angle that the next command is rate limited against
+    self._reset_speed_measurement(20.0)
+    self._reset_angle_measurement(0.0)
+    self.safety.set_controls_allowed(True)
+    self._set_prev_desired_angle(0)
+    step = get_max_angle_delta_vm(20.0, self.VM, _ForesterAngleLimits)
+    for i in range(1, 11):
+      self.assertFalse(self._tx(self._angle_cmd_msg(i * step, True, set_3=2)))
+    self.assertFalse(self._tx(self._angle_cmd_msg(10 * step, True)))
 
   def test_ignores_cruise_control_msg_in_angle_mode(self):
     self.assertFalse(self.safety.get_controls_allowed())
